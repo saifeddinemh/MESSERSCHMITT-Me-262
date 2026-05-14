@@ -1,0 +1,72 @@
+name: TITAN DevSecOps Pipeline
+
+on:
+  push:
+  pull_request:
+
+jobs:
+
+  security-scan:
+    runs-on: ubuntu-latest
+
+    steps:
+
+    - name: Checkout Repository
+      uses: actions/checkout@v4
+
+    - name: Setup Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.11"
+
+    - name: Install Security Tools
+      run: |
+        pip install bandit safety semgrep
+
+    # ─────────────────────────────
+    # BANDIT
+    # ─────────────────────────────
+    - name: Run Bandit SAST
+      run: |
+        bandit -r . -f json -o bandit-report.json || true
+
+    # ─────────────────────────────
+    # SAFETY
+    # ─────────────────────────────
+    - name: Dependency Vulnerability Scan
+      run: |
+        safety check --json > safety-report.json || true
+
+    # ─────────────────────────────
+    # SEMGREP
+    # ─────────────────────────────
+    - name: Run Semgrep
+      run: |
+        semgrep --config=auto . --json > semgrep-report.json || true
+
+    # ─────────────────────────────
+    # GITLEAKS
+    # ─────────────────────────────
+    - name: Run Gitleaks
+      uses: gitleaks/gitleaks-action@v2
+
+    # ─────────────────────────────
+    # TRIVY
+    # ─────────────────────────────
+    - name: Run Trivy Filesystem Scan
+      uses: aquasecurity/trivy-action@master
+      with:
+        scan-type: 'fs'
+        scan-ref: '.'
+
+    # ─────────────────────────────
+    # Upload Reports
+    # ─────────────────────────────
+    - name: Upload Security Reports
+      uses: actions/upload-artifact@v4
+      with:
+        name: titan-security-reports
+        path: |
+          bandit-report.json
+          safety-report.json
+          semgrep-report.json

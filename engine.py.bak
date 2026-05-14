@@ -1,0 +1,488 @@
+#!/usr/bin/env python3
+
+import json
+import sqlite3
+import os
+import time
+import threading
+import subprocess
+import datetime
+import hashlib
+import requests
+import ipaddress
+from config import *
+
+try:
+    from ai_predictor import load_model as ai_load, predict as ai_predict
+    AI_READY = ai_load()
+except Exception as e:
+    print(f"[AI] Not available: {e}")
+    AI_READY = False
+
+
+def init_db():
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+
+    c.execute("""
+    CREATE TABLE IF NOT EXISTS alerts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        time TEXT,
+        src_ip TEXT,
+        dst_ip TEXT,
+        src_port INTEGER,
+        dst_port INTEGER,
+        proto TEXT,
+        category TEXT,
+        severity TEXT,
+        score INTEGER,
+        signature TEXT,
+        mitre_id TEXT,
+        mitre_tactic TEXT,
+        raw TEXT,
+        hash TEXT UNIQUE
+    )
+    """)
+
+    c.execute("""
+    CREATE TABLE IF NOT EXISTS hosts (
+        ip TEXT PRIMARY KEY,
+        first_seen TEXT,
+        last_seen TEXT,
+        alert_count INTEGER DEFAULT 0,
+        score INTEGER DEFAULT 0,
+        severity TEXT DEFAULT "LOW",
+        top_category TEXT,
+        is_banned INTEGER DEFAULT 0
+    )
+    """)
+
+    c.execute("""
+    CREATE TABLE IF NOT EXISTS stats (
+        time TEXT,
+        total_alerts INTEGER,
+        critical_n INTEGER,
+        high_n INTEGER,
+        top_src TEXT
+    )
+    """)
+
+    c.execute("""
+    CREATE TABLE IF NOT EXISTS network_map (
+        ip TEXT PRIMARY KEY,
+        mac TEXT,
+        hostname TEXT,
+        first_seen TEXT,
+        last_seen TEXT,
+        open_ports TEXT,
+        role TEXT
+    )
+    """)
+
+    conn.commit()
+    conn.close()
+    print("[DB] Database initialized")
+
+
+def score_to_severity(score):
+    if score >= CRITICAL_SCORE:
+        return "CRITICAL"
+    if score >= HIGH_SCORE:
+        return "HIGH"
+    if score >= MEDIUM_SCORE:
+        return "MEDIUM"
+    return "LOW"
+
+
+def classify_alert(signature, category, proto="", dst_port=0):
+    sig = (signature or "").upper()
+    cat = (category or "").upper()
+    proto = (proto or "").upper()
+
+    if "ICMP PING DETECTED" in sig:
+        return "ICMP Sweep"
+    if dst_port == 23 or "TELNET" in sig:
+        return "Telnet Exposure"
+    if any(k in sig for k in ["SSH", "BRUTE", "AUTH FAIL", "LOGIN"]):
+        return "SSH Brute Force"
+    if any(k in sig for k in ["SCAN", "NMAP", "MASSCAN", "SWEEP"]):
+        return "Port Scan"
+    if any(k in sig for k in ["SQL", "UNION", "SELECT", "INJECTION"]):
+        return "SQL Injection"
+    if any(k in sig for k in ["WEB", "HTTP", "XSS", "CSRF", "NIKTO", "DIRBUST", "PHISHING"]):
+        return "Web Attack"
+    if any(k in sig for k in ["MALWARE", "TROJAN", "BACKDOOR", "RAT", "BOTNET", "C2"]):
+        return "Malware"
+    if any(k in sig for k in ["DNS", "TUNNEL", "DGA"]):
+        return "DNS Anomaly"
+    if any(k in sig for k in ["EXPLOIT", "CVE", "SHELLCODE", "OVERFLOW"]):
+        return "Exploit"
+    if "POLICY" in cat:
+        return "Policy Violation"
+    if any(k in cat for k in ["ANOMALY", "SUSPICIOUS", "UNUSUAL"]):
+        return "Network Anomaly"
+
+    return "Unknown"
+
+
+def compute_score(category, severity_num, dst_port, proto):
+    base = {
+        "SSH Brute Force":   75,
+        "Port Scan":         60,
+        "SQL Injection":     80,
+        "Web Attack":        65,
+        "Malware":           90,
+        "DNS Anomaly":       50,
+        "Exploit":           85,
+        "Policy Violation":  40,
+        "Network Anomaly":   45,
+        "ICMP Sweep":        35,
+        "Telnet Exposure":   70,
+        "Unknown":           30,
+    }.get(category, 30)
+
+    base += {"1": 20, "2": 10, "3": 5, "4": 0}.get(str(severity_num), 0)
+
+    danger_ports = {
+        22: 10, 23: 20, 3389: 15, 445: 15,
+        1433: 15, 3306: 10, 6379: 20, 27017: 20
+    }
+    base += danger_ports.get(int(dst_port or 0), 0)
+
+    base = min(base, 100)
+    return base, score_to_severity(base)
+
+
+def merge_ai_score(event, rule_score, rule_severity):
+    if not AI_READY:
+        return rule_score, rule_severity, None
+
+    try:
+        ai = ai_predict(event)
+        ai_score = int(ai.get("ai_score", rule_score))
+        final_score = int((rule_score * 0.65) + (ai_score * 0.35))
+        final_score = max(rule_score, final_score)
+        final_score = min(final_score, 100)
+        return final_score, score_to_severity(final_score), ai
+    except Exception as e:
+        return rule_score, rule_severity, {"error": str(e)}
+
+
+def should_ignore_event(src_ip, dst_ip, signature, proto):
+    sig = signature or ""
+
+    if not src_ip or src_ip.startswith("fe80") or src_ip == "0.0.0.0":
+        return True
+
+    if sig == "SURICATA Ethertype unknown":
+        return True
+
+    # Ignore SOC own ping sweep noise
+    if sig == "ICMP Ping Detected" and src_ip == SOC_IP:
+        return True
+
+    # Ignore ICMP from SOC network scan to old/wrong 192.168.10.0/24
+    if sig == "ICMP Ping Detected" and src_ip.startswith("192.168.20.") and dst_ip.startswith("192.168.10."):
+        return True
+
+    return False
+
+
+def send_telegram(src_ip, category, score, severity, signature):
+    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
+        return
+
+    msg = (
+        f"*TITAN SOC ALERT*\n"
+        f"IP: `{src_ip}`\n"
+        f"Type: `{category}`\n"
+        f"Score: `{score}/100` - {severity}\n"
+        f"`{signature[:120]}`"
+    )
+
+    try:
+        requests.post(
+            f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
+            json={"chat_id": TELEGRAM_CHAT_ID, "text": msg, "parse_mode": "Markdown"},
+            timeout=5
+        )
+    except Exception:
+        pass
+
+
+def update_host(src_ip, timestamp, score, severity, category):
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute("""
+    INSERT INTO hosts (ip, first_seen, last_seen, alert_count, score, severity, top_category)
+    VALUES (?, ?, ?, 1, ?, ?, ?)
+    ON CONFLICT(ip) DO UPDATE SET
+        last_seen = excluded.last_seen,
+        alert_count = alert_count + 1,
+        score = MAX(score, excluded.score),
+        severity = excluded.severity,
+        top_category = excluded.top_category
+    """, (src_ip, timestamp, timestamp, score, severity, category))
+    conn.commit()
+    conn.close()
+
+
+def process_event(event):
+    if event.get("event_type") != "alert":
+        return
+
+    alert = event.get("alert", {})
+    signature = alert.get("signature", "")
+    category = alert.get("category", "")
+    sev_num = alert.get("severity", 3)
+
+    src_ip = event.get("src_ip", "")
+    dst_ip = event.get("dest_ip", "")
+    src_port = int(event.get("src_port", 0) or 0)
+    dst_port = int(event.get("dest_port", 0) or 0)
+    proto = event.get("proto", "")
+    timestamp = event.get("timestamp", datetime.datetime.now().isoformat())
+
+    if should_ignore_event(src_ip, dst_ip, signature, proto):
+        return
+
+    our_category = classify_alert(signature, category, proto, dst_port)
+    rule_score, rule_severity = compute_score(our_category, sev_num, dst_port, proto)
+    score, severity, ai_data = merge_ai_score(event, rule_score, rule_severity)
+
+    mitre = MITRE.get(our_category, MITRE["Unknown"])
+
+    raw_obj = event.copy()
+    if ai_data:
+        raw_obj["titan_ai"] = ai_data
+
+    raw_str = f"{src_ip}|{dst_ip}|{signature}|{timestamp}|{src_port}|{dst_port}"
+    evt_hash = hashlib.md5(raw_str.encode()).hexdigest()
+
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+
+    try:
+        c.execute("""
+        INSERT INTO alerts (
+            time, src_ip, dst_ip, src_port, dst_port, proto,
+            category, severity, score, signature, mitre_id,
+            mitre_tactic, raw, hash
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            timestamp, src_ip, dst_ip, src_port, dst_port, proto,
+            our_category, severity, score, signature,
+            mitre["id"], mitre["tactic"],
+            json.dumps(raw_obj)[:1000], evt_hash
+        ))
+
+        conn.commit()
+        update_host(src_ip, timestamp, score, severity, our_category)
+
+        print(
+            f"[ALERT] {severity:8} | {score:3}/100 | "
+            f"{src_ip:15} -> {dst_ip:15} | {our_category} | {signature[:70]}"
+        )
+
+        if severity in ("CRITICAL", "HIGH"):
+            send_telegram(src_ip, our_category, score, severity, signature)
+
+    except sqlite3.IntegrityError:
+        pass
+    finally:
+        conn.close()
+
+
+class EveTailer:
+    def __init__(self, filepath):
+        self.filepath = filepath
+        self.running = False
+        self._thread = None
+
+    def _tail(self):
+        print(f"[EVE] Watching {self.filepath}")
+
+        while not os.path.exists(self.filepath):
+            print(f"[EVE] Waiting for {self.filepath}")
+            time.sleep(3)
+
+        with open(self.filepath, "r") as f:
+            f.seek(0, 2)
+
+            while self.running:
+                line = f.readline()
+                if not line:
+                    time.sleep(0.5)
+                    continue
+
+                line = line.strip()
+                if not line:
+                    continue
+
+                try:
+                    process_event(json.loads(line))
+                except json.JSONDecodeError:
+                    pass
+                except Exception as e:
+                    print(f"[EVE] Error: {e}")
+
+    def start(self):
+        self.running = True
+        self._thread = threading.Thread(target=self._tail, daemon=True)
+        self._thread.start()
+        print("[EVE] Tailer started")
+
+    def stop(self):
+        self.running = False
+
+
+def load_history(filepath, limit=500):
+    if not os.path.exists(filepath):
+        print(f"[HISTORY] {filepath} not found")
+        return
+
+    print(f"[HISTORY] Loading last {limit} events")
+    try:
+        result = subprocess.check_output(
+            ["tail", "-n", str(limit), filepath],
+            stderr=subprocess.DEVNULL
+        ).decode(errors="ignore")
+
+        count = 0
+        for line in result.splitlines():
+            try:
+                process_event(json.loads(line))
+                count += 1
+            except Exception:
+                pass
+
+        print(f"[HISTORY] Loaded {count} events")
+    except Exception as e:
+        print(f"[HISTORY] Error: {e}")
+
+
+def stats_snapshot():
+    while True:
+        time.sleep(60)
+        try:
+            conn = sqlite3.connect(DB_PATH)
+            c = conn.cursor()
+
+            c.execute("SELECT COUNT(*) FROM alerts")
+            total = c.fetchone()[0]
+
+            c.execute("SELECT COUNT(*) FROM alerts WHERE severity='CRITICAL'")
+            crit = c.fetchone()[0]
+
+            c.execute("SELECT COUNT(*) FROM alerts WHERE severity='HIGH'")
+            high = c.fetchone()[0]
+
+            c.execute("SELECT src_ip FROM alerts GROUP BY src_ip ORDER BY COUNT(*) DESC LIMIT 1")
+            row = c.fetchone()
+            top = row[0] if row else ""
+
+            c.execute(
+                "INSERT INTO stats VALUES (?, ?, ?, ?, ?)",
+                (datetime.datetime.now().isoformat(), total, crit, high, top)
+            )
+
+            conn.commit()
+            conn.close()
+
+            print(f"[STATS] Total:{total} Critical:{crit} High:{high} TopSrc:{top}")
+        except Exception as e:
+            print(f"[STATS] Error: {e}")
+
+
+def discover_host(ip):
+    try:
+        result = subprocess.run(
+            ["ping", "-c", "1", "-W", "1", ip],
+            capture_output=True,
+            timeout=3
+        )
+
+        if result.returncode == 0:
+            conn = sqlite3.connect(DB_PATH)
+            now = datetime.datetime.now().isoformat()
+
+            role = "gateway" if ip == GATEWAY_IP else "soc" if ip == SOC_IP else "host"
+
+            conn.execute("""
+            INSERT INTO network_map (ip, first_seen, last_seen, role)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(ip) DO UPDATE SET last_seen=excluded.last_seen
+            """, (ip, now, now, role))
+
+            conn.commit()
+            conn.close()
+            return True
+
+    except Exception:
+        pass
+
+    return False
+
+
+def run_network_scan():
+    print(f"[SCAN] Starting network discovery on {HOME_NET}")
+
+    net = ipaddress.ip_network(HOME_NET, strict=False)
+    threads = []
+    found = []
+    lock = threading.Lock()
+
+    def check(ip):
+        if discover_host(ip):
+            with lock:
+                found.append(ip)
+            print(f"[SCAN] Found: {ip}")
+
+    for ip in net.hosts():
+        ip = str(ip)
+
+        # Avoid scanning self
+        if ip == SOC_IP:
+            continue
+
+        t = threading.Thread(target=check, args=(ip,), daemon=True)
+        threads.append(t)
+        t.start()
+
+        if len(threads) % 30 == 0:
+            for th in threads[-30:]:
+                th.join(timeout=2)
+
+    for t in threads:
+        t.join(timeout=1)
+
+    print(f"[SCAN] Discovery done. Found {len(found)} hosts: {found}")
+    return found
+
+
+if __name__ == "__main__":
+    print("===================================")
+    print(" TITAN SOC ENGINE v2.1")
+    print(" Suricata + SQLite + AI Scoring")
+    print("===================================")
+
+    init_db()
+    load_history(SURICATA_EVE, limit=500)
+
+    tailer = EveTailer(SURICATA_EVE)
+    tailer.start()
+
+    stats_thread = threading.Thread(target=stats_snapshot, daemon=True)
+    stats_thread.start()
+
+    run_network_scan()
+
+    print("[ENGINE] Running. Press Ctrl+C to stop")
+
+    try:
+        while True:
+            time.sleep(10)
+    except KeyboardInterrupt:
+        print("[ENGINE] Stopping")
+        tailer.stop()

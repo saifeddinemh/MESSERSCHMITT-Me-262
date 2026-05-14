@@ -1,0 +1,4 @@
+Traceback (most recent call last):
+  File "/home/saifeddine/titan-soc/engine.py", line 15, in <module>
+    from ipwhois import IPWhois
+ModuleNotFoundError: No module named 'ipwhois'

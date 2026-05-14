@@ -1,0 +1,27 @@
+{
+  "accuracy": 69.87,
+  "classes": [
+    "BenignPositive",
+    "FalsePositive",
+    "TruePositive"
+  ],
+  "features": [
+    "Category",
+    "MitreTechniques",
+    "AlertTitle",
+    "EntityType",
+    "EvidenceRole",
+    "SuspicionLevel",
+    "LastVerdict",
+    "CountryCode",
+    "OSFamily",
+    "ActionGrouped",
+    "ActionGranular",
+    "ThreatFamily",
+    "ResourceType",
+    "AntispamDirection"
+  ],
+  "n_estimators": 100,
+  "train_rows": 400000,
+  "train_time_s": 6.7
+}

@@ -1,0 +1,13 @@
+Starting Nmap 7.95 ( https://nmap.org ) at 2026-05-05 16:07 CET
+Nmap scan report for 192.168.10.1
+Host is up (0.019s latency).
+
+PORT     STATE  SERVICE
+22/tcp   closed ssh
+23/tcp   open   telnet
+80/tcp   closed http
+443/tcp  closed https
+3306/tcp closed mysql
+MAC Address: CA:01:07:BA:00:1C (Unknown)
+
+Nmap done: 1 IP address (1 host up) scanned in 0.32 seconds
